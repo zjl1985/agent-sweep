@@ -1,0 +1,210 @@
+namespace sweep
+
+priv enum Msg {
+    Dismiss, Run, Tab(u64), Toggle(u64), All, Ask(u64), Cancel, Confirm,
+    Nav(u64), Focus, Query(str), Age(u64), Sort(u64), Refresh, Lang, Theme, Settings, Mode(u64)
+}
+
+priv struct State {
+    busy: bool = false, root: str, tab: u64 = 0, rows: Vec<Item> = [], pending: u64 = 0, note: str = "",
+    cursor: u64 = std.u64.MAX, query: str = "", age: u64 = 0, sort: u64 = 0, now: i64 = 0,
+    zh: bool = true, light: bool = false, settings: bool = false, mode: u64 = 2,
+    active: u64 = 0, archived: u64 = 0, active_size: u64 = 0, archived_size: u64 = 0,
+    disk_size: u64 = 0, other: str = "",
+}
+
+priv fn folder(tab: u64) -> str {
+    if tab == 0 { "sessions" } else if tab == 1 { "archived_sessions" } else { "sweep_trash" }
+}
+
+priv fn visible(s: State, r: Item) -> bool {
+    let days: [i64;4] = [0,7,30,90]
+    ((s.tab == 3) == r.trash && (s.tab == 0 || s.tab == 3 || (s.tab == 2) == r.archived)) &&
+    (s.age == 0 || r.info.modified.ns < s.now - days[s.age]*86400000000000) &&
+    (s.query == "" || r.search.contains(std.text.lower(s.query)))
+}
+
+priv fn order(mut s: State) {
+    let size = s.sort == 0
+    s.rows.sort_by { a,b =>
+        if size && a.info.len != b.info.len {
+            if a.info.len > b.info.len { .Less } else { .Greater }
+        } else if a.info.modified > b.info.modified { .Less }
+        else if a.info.modified < b.info.modified { .Greater } else { .Equal }
+    }
+}
+
+priv fn load_rows(mut s: State) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    s.now = std.sys.Clock.wall().ns
+    let rows = scan(s.root,"sessions")?
+    let archive = scan(s.root,"archived_sessions")?
+    s.active = rows.len()
+    s.archived = archive.len()
+    s.active_size = 0
+    s.archived_size = 0
+    for r in rows { s.active_size += r.info.len }
+    while !archive.is_empty() {
+        let r = archive.pop() catch { NotFound { .. } => break }
+        r.archived = true
+        s.archived_size += r.info.len
+        rows.push(move r)
+    }
+    let trash = scan(s.root,"sweep_trash")?
+    while !trash.is_empty() {
+        let r = trash.pop() catch { NotFound { .. } => break }
+        r.trash = true
+        rows.push(move r)
+    }
+    enrich(s.root,mut rows)
+    s.rows = move rows
+    order(mut s)
+    s.disk_size = disk(s.root,64)
+    let other = ""
+    for name in ["logs_2.sqlite","thread_history_1.sqlite","plugins","generated_images","cache"] {
+        let path = "${s.root}/$name"
+        let bytes = disk(path,64) + disk("$path-wal",1) + disk("$path-shm",1)
+        if bytes > 0 { other.push("$name  ${size_label(bytes)}     ") }
+    }
+    s.other = move other
+}
+
+priv fn reload(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    s.pending = 0
+    s.cursor = std.u64.MAX
+    s.rows.clear()
+    load_rows(mut s) catch { std.sys.IoError { .. } => s.note = "Scan failed / 扫描失败" }
+}
+
+priv fn update(mut s: State, move msg: Msg) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let save = (msg is .Lang) || (msg is .Theme) || (msg is .Mode(_))
+    match move msg {
+        .Dismiss => s.note = ""
+        .Run => ()
+        .Nav(key) => {
+            let prev = std.u64.MAX
+            for i in 0..s.rows.len() {
+                if visible(s,s.rows[i]) {
+                    if key == 0 || (key == 1 && (s.cursor == std.u64.MAX || i > s.cursor)) {
+                        s.cursor = i
+                        break
+                    }
+                    if key == 2 && (s.cursor == std.u64.MAX || i >= s.cursor) {
+                        s.cursor = if prev == std.u64.MAX { i } else { prev }
+                        break
+                    }
+                    prev = i
+                }
+            }
+            if key == 3 { s.cursor = prev }
+        }
+        .Focus => ()
+        .Query(q) => s.query = move q
+        .Age(a) => s.age = a
+        .Sort(a) => { s.sort = a; order(mut s) }
+        .Lang => s.zh = !s.zh
+        .Theme => s.light = !s.light
+        .Mode(m) => s.mode = m
+        .Settings => s.settings = !s.settings
+        .Refresh => {
+            s.note = ""
+            reload(mut s)
+            let n = s.active+s.archived
+            if s.note == "" { s.note = if s.zh { "扫描完成，共 $n 个会话文件" } else { "Scan complete · $n session files" } }
+        }
+        .Tab(t) => {
+            let rescan = (s.tab == 3) != (t == 3)
+            s.tab = t
+            s.note = ""
+            if rescan { reload(mut s) }
+        }
+        .Toggle(i) => {
+            if i < s.rows.len() && visible(s,s.rows[i]) {
+                s.cursor = i
+                let select = !s.rows[i].selected
+                let name = s.rows[i].name.clone()
+                let dir = s.rows[i].dir.clone()
+                for j in 0..s.rows.len() {
+                    if visible(s,s.rows[j]) && s.rows[j].dir == dir && s.rows[j].name[0..70] == name[0..70] {
+                        s.rows[j].selected = select
+                    }
+                }
+            }
+        }
+        .All => {
+            let all = true
+            for r in s.rows { if visible(s,r) && !r.selected { all = false } }
+            for i in 0..s.rows.len() {
+                if visible(s,s.rows[i]) { s.rows[i].selected = !all }
+            }
+        }
+        .Ask(t) => s.pending = t
+        .Cancel => s.pending = 0
+        .Confirm => {
+            if s.pending == 0 { return }
+            let done: u64 = 0
+            let partial: u64 = 0
+            let skipped: u64 = 0
+            let bytes: u64 = 0
+            for r in s.rows {
+                if r.selected && visible(s,r) {
+                    let ok = if s.pending >= 4 {
+                        let last = true
+                        for other in s.rows {
+                            if other.name[28..64] == r.name[28..64] && (other.dir != r.dir || other.name != r.name) &&
+                                (std.sys.Fs.exists("${other.dir}/${other.name}") ?? true) { last = false }
+                        }
+                        let result = remove_session(s.root,r,s.pending == 4,last) ?? 0
+                        if result == 2 { partial += 1 }
+                        result > 0
+                    }
+                        else { relocate(s.root, folder(s.pending - 1), r) ?? false }
+                    if ok { done += 1; bytes += r.info.len } else { skipped += 1 }
+                }
+            }
+            s.note = if s.zh { "完成 $done 项 · ${size_label(bytes)} · 跳过 $skipped 项 · 关联清理失败 $partial 项" } else { "$done completed · ${size_label(bytes)} · $skipped skipped · $partial partial" }
+            reload(mut s)
+        }
+    }
+    if save {
+        let prefs = "${s.zh} ${s.light} ${s.mode}"
+        std.sys.Fs.write_atomic("${s.root}/.sweep-settings",std.bytes.of_str(prefs)) catch {
+            std.sys.IoError { .. } => s.note = "设置未保存 / Preferences not saved"
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let home = std.os.env("HOME") ?? ""
+        if home == "" { return 1 }
+        let path = std.os.env("CODEX_HOME") ?? "$home/.codex"
+        if !path.starts_with("/") { return 1 }
+        let s = State { root: std.sys.Fs.resolve(path) ?? path.clone() }
+        let prefs = (prefix("${s.root}/.sweep-settings",64) ?? "").split(" ")
+        if prefs.len() == 3 {
+            s.zh = prefs[0] == "true"
+            s.light = prefs[1] == "true"
+            s.mode = if prefs[2] == "1" { 1 } else if prefs[2] == "0" { 0 } else { 2 }
+        }
+        reload(mut s)
+        ui.app.run("Codex Sweep", 980.0, 740.0, move s, draw, { mut state, move msg, mut cmds =>
+            if state.busy {
+                if msg is .Run {
+                    state.busy = false
+                    if state.pending == 0 { update(mut state,.Refresh) }
+                    else { update(mut state,.Confirm) }
+                }
+            } else if (msg is .Refresh) || (msg is .Confirm) {
+                state.busy = true
+                cmds.after(std.time.millis(65),.Run)
+            } else if msg is .Focus { cmds.focus(ui.key("root").child("filters").child("query")) }
+            else {
+                let nav = msg is .Nav(_)
+                update(mut state, move msg)
+                if nav && state.cursor < state.rows.len() {
+                    cmds.focus(ui.key("root").child("list${state.tab}-0").child("row${state.cursor}").child("check").child("pick").child("action"))
+                }
+            }
+         })
+    }
+}

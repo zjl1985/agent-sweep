@@ -1,0 +1,55 @@
+namespace sweep
+
+priv fn relocate(root: str, folder: str, item: Item) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dest = "$root/$folder"
+    let src = "${item.dir}/${item.name}"
+    let target = "$dest/${item.name}"
+    if !rollout(item.name) || std.sys.Fs.stat(src)? != item.info || item.info.kind != .File { return false }
+    if std.sys.Fs.resolve(item.dir)? != item.dir { return false }
+    std.sys.Fs.make_dir_all(dest)?
+    if std.sys.Fs.stat(dest)?.kind != .Dir || std.sys.Fs.exists(target)? { return false }
+    std.sys.Fs.rename(src, target)?
+    true
+}
+
+test "scan nested files, reject edits and collisions, archive, trash, restore and purge" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("codex-sweep")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let dir = "$root/sessions/2026/01/02"
+        let n = "rollout-2026-01-02T00-00-00-01a00000-0000-0000-0000-00000000000b.jsonl"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/$n", "demo")?
+        std.sys.write_text("$dir/other.jsonl", "keep")?
+        let rows = scan(root, "sessions")?
+        assert rows.len() == 1
+        std.sys.write_text("$dir/$n", "changed")?
+        assert !relocate(root, "archived_sessions", rows[0])?
+        let current = scan(root, "sessions")?
+        std.sys.Fs.make_dir_all("$root/archived_sessions")?
+        std.sys.write_text("$root/archived_sessions/$n", "existing")?
+        assert !relocate(root, "archived_sessions", current[0])?
+        std.sys.Fs.remove("$root/archived_sessions/$n")?
+        assert relocate(root, "archived_sessions", current[0])?
+        let archived = scan(root, "archived_sessions")?
+        assert relocate(root, "sweep_trash", archived[0])?
+        let trash = scan(root, "sweep_trash")?
+        assert relocate(root, "sessions", trash[0])?
+        let restored = scan(root, "sessions")?
+        assert !purge(root, restored[0])?
+        assert relocate(root, "sweep_trash", restored[0])?
+        let last = scan(root, "sweep_trash")?
+        assert purge(root, last[0])?
+        assert scan(root, "sweep_trash")?.is_empty()
+        assert std.sys.Fs.exists("$dir/other.jsonl")?
+    }
+}
+
+priv fn purge(root: str, item: Item) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if item.dir != "$root/sweep_trash" || !rollout(item.name) || item.info.kind != .File { return false }
+    let path = "${item.dir}/${item.name}"
+    if std.sys.Fs.resolve(item.dir)? != item.dir || std.sys.Fs.stat(path)? != item.info { return false }
+    std.sys.Fs.remove(path)?
+    true
+}

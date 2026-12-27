@@ -1,0 +1,66 @@
+namespace sweep
+
+priv fn command(program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.timeout_ns = 15000000000
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
+    !result.timed_out
+}
+
+// Only called with the UUID slice of a validated rollout filename.
+priv fn cleanup_db(root: str, name: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !rollout(name) { return false }
+    let id = name[28..64]
+    let ok = true
+    for db in ["thread_history_1.sqlite","state_5.sqlite"] {
+        let path = "$root/$db"
+        if std.sys.Fs.exists(path)? {
+            if std.sys.Fs.stat(path)?.kind != .File { return false }
+            let sql = "BEGIN IMMEDIATE;"
+            for table in ["thread_items","thread_realtime_items","thread_turns","thread_history_projection_state","thread_dynamic_tools","thread_read_receipts","threads"] {
+                let state = table == "thread_dynamic_tools" || table == "thread_read_receipts" || table == "threads"
+                if state == (db == "state_5.sqlite") {
+                    let col = if table == "threads" { "id" } else { "thread_id" }
+                    let cmd = std.sys.command("/usr/bin/sqlite3")
+                    cmd.args = ["-init","/dev/null","-readonly",path.clone(),"SELECT 1 FROM sqlite_master WHERE type='table' AND name='$table';"]
+                    let out = std.sys.Process.run(cmd) catch {
+                        std.sys.IoError { .. } => return false
+                        std.sys.Nonzero { .. } => return false
+                    }
+                    if out.stdout.trim() == "1" { sql.push("DELETE FROM $table WHERE $col='$id';") }
+                }
+            }
+            sql.push("COMMIT;")
+            if !command("/usr/bin/sqlite3",["-init","/dev/null","-bail","-cmd",".timeout 500",path.clone(),move sql]) { ok = false }
+        }
+    }
+    ok
+}
+
+priv fn valid_source(root: str,r: Item) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${r.dir}/${r.name}"
+    rollout(r.name) && r.info.kind == .File &&
+    (r.dir == "$root/sessions" || r.dir.starts_with("$root/sessions/") || r.dir == "$root/archived_sessions" || r.dir == "$root/sweep_trash") &&
+    std.sys.Fs.resolve(r.dir)? == r.dir && std.sys.Fs.stat(path)? == r.info
+}
+
+priv fn remove_session(root: str,r: Item,permanent: bool,last: bool) -> u64 needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError } {
+    if !valid_source(root,r)? { return 0 }
+    let path = "${r.dir}/${r.name}"
+    let images = "$root/generated_images/${r.name[28..64]}"
+    let linked = last && std.sys.Fs.exists(images)?
+    if linked && (std.sys.Fs.stat(images)?.kind != .Dir || std.sys.Fs.resolve(images)? != images) { return 0 }
+    if !permanent {
+        let args: Vec<str> = [path.clone()]
+        if linked { args.push(images.clone()) }
+        return if command("/usr/bin/trash",move args) { 1 } else { 0 }
+    }
+    std.sys.Fs.remove(path)?
+    if linked { std.sys.Fs.remove_tree(images) catch { std.sys.IoError { .. } => return 2 } }
+    if last && !(cleanup_db(root,r.name) ?? false) { return 2 }
+    1
+}

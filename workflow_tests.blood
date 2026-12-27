@@ -1,0 +1,46 @@
+namespace sweep
+
+test "metadata, filters, selection, settings, and scoped permanent deletion" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweep-workflow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let id = "01a00000-0000-0000-0000-00000000000b"
+        let file = "rollout-2026-01-02T00-00-00-$id.jsonl"
+        std.sys.Fs.make_dir_all("$root/sessions")?
+        std.sys.Fs.make_dir_all("$root/archived_sessions")?
+        std.sys.Fs.make_dir_all("$root/generated_images/$id")?
+        std.sys.write_text("$root/generated_images/$id/a","image")?
+        std.sys.write_text("$root/session_index.jsonl",r#"{"id":"01a00000-0000-0000-0000-00000000000b","thread_name":"Refactor API"}"#)?
+        std.sys.write_text("$root/sessions/$file",r#"{"type":"session_meta","payload":{"cwd":"/tmp/myProject"}}"#)?
+        std.sys.write_text("$root/archived_sessions/rollout-2026-01-02T00-00-00-01a00000-0000-0000-0000-00000000000c.jsonl.zst","safe")?
+        let db = "$root/state_5.sqlite"
+        assert command("/usr/bin/sqlite3",[db.clone(),"CREATE TABLE threads(id TEXT); INSERT INTO threads VALUES('$id'),('keep');"])
+        let s = State { root: root.clone() }
+        reload(mut s)
+        assert s.active == 1 && s.archived == 1
+        assert s.rows[0].title == "Refactor API"
+        assert s.rows[0].cwd == "/tmp/myProject"
+        update(mut s,.Nav(1))
+        assert s.cursor == 0
+        update(mut s,.Nav(3))
+        assert s.cursor == 1
+        update(mut s,.Nav(2))
+        assert s.cursor == 0
+        update(mut s,.Age(1))
+        assert !visible(s,s.rows[0])
+        update(mut s,.Age(0))
+        update(mut s,.Query("myproject"))
+        update(mut s,.All)
+        assert s.rows[0].selected && !s.rows[1].selected
+        update(mut s,.Mode(1))
+        assert std.sys.Fs.exists("$root/.sweep-settings")?
+        update(mut s,.Ask(4))
+        update(mut s,.Confirm)
+        assert s.active == 0 && s.archived == 1
+        assert !std.sys.Fs.exists("$root/generated_images/$id")?
+        let cmd = std.sys.command("/usr/bin/sqlite3")
+        cmd.args = [db.clone(),"SELECT id FROM threads;"]
+        assert std.sys.Process.run(cmd)?.stdout.trim() == "keep"
+    }
+}

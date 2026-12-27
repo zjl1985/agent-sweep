@@ -1,0 +1,159 @@
+namespace sweep
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let z = s.zh
+    let t = if s.light { ui.Theme.light() } else { ui.Theme.dark() }
+    let theme = if s.light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets { top: 40.0, left: 24.0, right: 24.0, bottom: 20.0 }, color: .Some(t.text) })
+    let title = v.style(ui.Style { font: ui.Font.sized(21.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0,0) })
+    let card = v.style(ui.Style {
+        radius: 12.0, corners: .Squircle, bg: .Some(t.surface),
+        border_w: 1.0, border: .Some(t.border), clip_children: true
+    })
+    let minor = false
+    let count: u64 = 0
+    let n: u64 = 0
+    let picked: u64 = 0
+    let archived = false
+    for r in s.rows {
+        if visible(s,r) {
+            n += 1
+            if r.selected { count += 1; picked += r.info.len; archived = archived || r.archived }
+        }
+    }
+    let primary = ui.kit.ButtonStyle { kind: .Primary, size: .Lg, radius: 10.0, fill: true, disabled: count == 0 }
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("title", if s.pending != 0 { if z { "确认所选会话" } else { "Review selection" } } else if z { "Codex 会话清理" } else { "Codex sessions" }, title)
+            v.space()
+            if s.pending == 0 {
+                action(mut v,"lang",if z { "EN" } else { "中文" },minor,t,.Lang)
+                action(mut v,"theme",if s.light { if z { "深色" } else { "Dark" } } else if z { "浅色" } else { "Light" },minor,t,.Theme)
+                action(mut v,"settings",if z { "设置" } else { "Settings" },s.settings,t,.Settings)
+                action(mut v,"refresh",if z { "重新扫描" } else { "Refresh" },minor,t,.Refresh)
+            }
+        }
+        if s.pending == 0 {
+            v.key(.Down,ui.Mods {},.Nav(1))
+            v.key(.Up,ui.Mods {},.Nav(2))
+            v.key(.Home,ui.Mods {},.Nav(0))
+            v.key(.End,ui.Mods {},.Nav(3))
+            if s.cursor < s.rows.len() {
+                v.key(.Space,ui.Mods {},.Toggle(s.cursor))
+                v.key(.Enter,ui.Mods {},.Toggle(s.cursor))
+            }
+            v.key(.Char { ch: 107 },ui.Mods { cmd: true },.Focus)
+            v.key(.Char { ch: 44 },ui.Mods { cmd: true },.Settings)
+        } else { v.key(.Escape,ui.Mods {},.Cancel) }
+        if s.busy {
+            v.label_styled(if s.pending == 0 { if z { "正在扫描会话…" } else { "Scanning sessions…" } } else if z { "正在处理所选会话…" } else { "Processing selection…" },title)
+        }
+        if s.settings && s.pending == 0 {
+            v.label(if z { "默认删除方式" } else { "Default deletion mode" })
+            picker(mut v,"mode",if z { ["应用回收区","永久删除","系统废纸篓"] } else { ["App trash","Permanent","Mac Trash"] },s.mode,350.0,t,{ i => Msg.Mode(i) })
+        }
+        let labels = if z { ["全部会话","活跃","已归档","Codex 总占用"] } else { ["All sessions","Active","Archived","Codex storage"] }
+        let totals = [s.active_size+s.archived_size,s.active_size,s.archived_size,s.disk_size]
+        let counts = [s.active+s.archived,s.active,s.archived,0]
+        v.row("stats",ui.Box { gap: 10.0 }) { mut v =>
+            for i in 0..4 {
+                let active = i == s.tab && i < 3
+                let tile = if i == 3 || s.pending != 0 { card } else { v.style(ui.Style { radius: 12.0,..interactive(t,active) }) }
+                let value = if active && s.pending == 0 { v.style(ui.Style { color: .Some(paper()),font: ui.Font.sized(23.0,ui.FACE_SEMIBOLD) }) } else { title }
+                let caption = if active && s.pending == 0 { v.style(ui.Style { color: .Some(paper()) }) } else { muted }
+                v.col("metric$i",ui.Box { w: .Fill, gap: 4.0, style: tile }.with_pad_xy(16.0,12.0)) { mut v =>
+                    v.text("bytes",size_label(totals[i]),value)
+                    v.text("caption",if i == 3 { labels[i] } else { "${labels[i]}  ·  ${counts[i]}" },caption)
+                }
+                if i < 3 && s.pending == 0 { v.on_click(.Tab(i)) }
+            }
+        }
+        if s.other != "" { v.label_styled(s.other,muted) }
+        if s.note != "" && !s.busy {
+            v.row("notice",ui.Box { style: card,align: .Center }.with_pad_xy(12.0,4.0)) { mut v =>
+                v.label_styled(s.note,v.style(ui.Style { color: .Some(t.text) }))
+                v.space()
+                action(mut v,"dismiss",if z { "知道了" } else { "Dismiss" },false,t,.Dismiss)
+            }
+        }
+        if s.pending == 0 {
+            v.row("filters",ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.field("query",if z { "搜索标题、目录或 ID" } else { "Title, folder or ID" },s.query,ui.FieldSpec { w: .Fill,h: .Fixed(34.0),style: card },{ move q => Msg.Query(move q) })
+                picker(mut v,"tab",if z { ["全部","活跃","归档","回收区"] } else { ["All","Active","Archive","Trash"] },s.tab,250.0,t,{ i => Msg.Tab(i) })
+                picker(mut v,"age",if z { ["不限","7天+","30天+","90天+"] } else { ["Any","7d+","30d+","90d+"] },s.age,250.0,t,{ i => Msg.Age(i) })
+                picker(mut v,"sort",if z { ["大小 ↓","更新 ↓"] } else { ["Size ↓","Updated ↓"] },s.sort,156.0,t,{ i => Msg.Sort(i) })
+            }
+        }
+        let pill = ui.Style { corners: .Capsule,bg: .Some(t.border),clip_children: true }
+        let progress = if n == 0 { 0.0 } else { (v.width()-48.0)*count.to_f32()/n.to_f32() }
+        v.col("progress",ui.Box { h: .Fixed(5.0),style: v.style(pill) }) { mut v =>
+            v.rect("fill",ui.Box { w: .Fixed(progress),h: .Fill,style: v.style(ui.Style { bg: .Some(t.accent),..pill }) })
+            v.spring_size()
+        }
+        v.scroll("list${s.tab}-${s.pending}",ui.Box { h: .Fill,style: card }) { mut v =>
+            if n == 0 { v.label_styled(if z { "暂无匹配会话" } else { "No matching sessions" },muted) }
+            let seen: u64 = 0
+            for i in 0..s.rows.len() {
+                let r = s.rows[i]
+                if visible(s,r) && (s.pending == 0 || r.selected) {
+                    if seen > 0 { ui.kit.divider_h(mut v,"d$i",theme) }
+                    let kind = if r.name.ends_with(".zst") { "ZST  ·  " } else { "" }
+                    let tag = if r.archived { if z { "[归档]  " } else { "[Archived]  " } } else { "" }
+                    let id = r.name[28..64]
+                    let sub = if r.cwd == "" { "$id" } else { "${r.cwd}   ·   ${r.name[28..36]}" }
+                    let tint = if r.selected { ui.Color.mix_srgb(t.surface,crimson(),0.23) } else { t.surface }
+                    let row_style = if s.pending == 0 {
+                        ui.Style { bg: .Some(tint), hover_bg: .Some(ui.Color.mix_srgb(tint,crimson(),0.19)), pressed_bg: .Some(ui.Color.mix_srgb(tint,crimson(),0.48)) }
+                    } else { ui.Style { bg: .Some(t.surface) } }
+                    v.row("row$i",ui.Box { style: v.style(row_style),align: .Center,gap: 8.0 }.with_pad_xy(8.0,8.0)) { mut v =>
+                        let stripe = if r.selected { crimson() } else if s.cursor == i { t.muted } else { ui.Color.clear() }
+                        v.rect("edge",ui.Box { w: .Fixed(4.0),h: .Fixed(34.0),style: v.style(ui.Style { bg: .Some(stripe),corners: .Capsule }) })
+                        if s.pending == 0 {
+                            v.col("check",ui.Box { w: .Fixed(24.0) }) { mut v =>
+                                ui.kit.checkbox(mut v,"pick","",if r.selected { .Checked } else { .Unchecked },.Toggle(i),theme)
+                            }
+                        }
+                        v.col("meta",ui.Box { w: .Fill,gap: 3.0 }) { mut v =>
+                            v.text_box("name","$tag${r.title}",.Fill,.Fixed(19.0),v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(14.0,ui.FACE_SEMIBOLD) }))
+                            v.text_box("dir","$kind$sub",.Fill,.Fixed(17.0),muted)
+                        }
+                        v.text("date",r.updated,muted)
+                        v.text_box("size",size_label(r.info.len),.Fixed(84.0),.Hug,v.style(ui.Style { color: .Some(t.text) }))
+
+                    }
+                    if s.pending == 0 { v.on_click(.Toggle(i)) }
+                    seen += 1
+                }
+            }
+        }
+        v.row("summary",ui.Box { align: .Center,gap: 10.0 }) { mut v =>
+            v.label_styled(if z { "已选 $count / $n 项   ·   ${size_label(picked)}" } else { "$count of $n selected   ·   ${size_label(picked)}" },muted)
+            v.space()
+            if s.pending == 0 {
+                action(mut v,"all",if count == n { if z { "取消全选" } else { "Clear" } } else if z { "全选" } else { "Select all" },minor,t,.All)
+                if count > 0 && (!archived || s.tab >= 2) {
+                    action(mut v,"archive",if s.tab >= 2 { if z { "恢复" } else { "Restore" } } else if z { "归档" } else { "Archive" },minor,t,.Ask(if s.tab >= 2 { 1 } else { 2 }))
+                }
+            } else {
+                if s.pending >= 3 && s.tab != 3 {
+                    picker(mut v,"delete",if z { ["应用回收区","永久删除","系统废纸篓"] } else { ["App trash","Permanent","Mac Trash"] },s.pending-3,350.0,t,{ i => Msg.Ask(i+3) })
+                }
+                action(mut v,"cancel",if z { "取消" } else { "Cancel" },minor,t,.Cancel)
+            }
+        }
+        if s.pending == 0 {
+            if count == 0 {
+                ui.kit.button(mut v,"clean",if z { "选择会话后可删除" } else { "Select sessions to delete" },primary,theme,.All)
+            } else {
+                v.button_box("clean",if z { "删除所选 $count 项   ·   ${size_label(picked)}" } else { "Delete $count selected   ·   ${size_label(picked)}" },.Fill,.Fixed(42.0),v.style(interactive(t,true).with_pad_xy(12.0,11.0)),.Ask(if s.tab == 3 { 4 } else { 3+s.mode }))
+            }
+        } else {
+            if s.pending >= 4 {
+                v.label_styled(if z { "请先关闭相关会话。最后一个副本删除时包含生成图片，永久删除还会清理 SQLite 记录。" } else { "Close related sessions. Last copy includes images. Permanent deletion also removes SQLite records." },muted)
+            }
+            let actions = if z { ["","确认恢复","确认归档","确认移入回收区","永久删除，无法撤销","移入系统废纸篓"] } else { ["","Restore","Archive","Move to trash","Delete permanently — irreversible","Move to Mac Trash"] }
+            v.button_box("confirm",actions[s.pending],.Fill,.Fixed(42.0),v.style(interactive(t,true).with_pad_xy(12.0,11.0)),.Confirm)
+        }
+    }
+}

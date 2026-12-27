@@ -1,0 +1,275 @@
+namespace bloodui
+
+priv const WHITE: u32 = 0xf6f4f5
+priv const GRAY: u32 = 0x9b9ba5
+priv const RED: u32 = 0xff4054
+priv struct Demo {
+    tab: u64 = 0
+    rows: Vec<Item> = []
+    category: Vec<u64> = []
+    checked: Vec<bool> = []
+    hover: u64 = std.u64.MAX
+    down: u64 = std.u64.MAX
+    ascending: bool = false
+    zh: bool = true
+    offset: u64 = 0
+    storage: u64 = 0
+    simulated: bool = false
+    failed: bool = false
+}
+
+priv fn read_catalog(root:str,zh:bool) -> Demo needs { std.sys.Fs,std.sys.Clock } fails { std.sys.IoError } {
+    let d=Demo { zh }
+    if std.sys.Fs.stat(root)?.kind != .Dir { d.failed=true; return move d }
+    for folder in ["sessions","archived_sessions","sweep_trash"] {
+        let files=scan(root,folder)?
+        while !files.is_empty() {
+            let item=files.pop() catch { NotFound { .. } => break }
+            item.archived=folder=="archived_sessions"
+            item.trash=folder=="sweep_trash"
+            d.rows.push(move item)
+        }
+    }
+    d.rows.sort_by { a,b =>
+        if a.info.len>b.info.len { .Less } else if a.info.len<b.info.len { .Greater } else { .Equal }
+    }
+    enrich(root,mut d.rows)
+    for r in d.rows {
+        d.category.push(if r.trash { 3 } else if r.archived { 2 } else { 1 })
+        d.checked.push(false)
+    }
+    d.storage=disk(root,64)
+    move d
+}
+
+priv fn crop_label(label:str,limit:u64) -> str {
+    let clean=label.replace("\n"," ").replace("\r"," ").replace("\t"," ")
+    if clean.len()<=limit { return move clean }
+    "${clean[0..clean.floor_char_boundary(limit)]}…"
+}
+
+priv fn area(x:f32,y:f32,w:f32,h:f32) -> Bounds<Pixels> {
+    Bounds.new(point(px(x),px(y)),size(px(w),px(h)))
+}
+priv fn panel(mut s: Scene,x:f32,y:f32,w:f32,h:f32,c:u32,r:f32) {
+    s.insert_quad(Quad { bounds:area(x,y,w,h),background:.Some(rgb(c)),corner_radii:Corners.all(px(r)) })
+}
+priv fn caption(mut s:Scene,x:f32,y:f32,label:str,pt:f32,c:u32) {
+    s.insert_text_run(TextRun { bounds:area(x,y,430.0,pt+6.0),text:label.clone(),font_size:px(pt),color:rgb(c),font:Font { family:"system",weight:if c==WHITE { .Semibold } else { .Normal } } })
+}
+priv fn matches_tab(d:Demo,i:u64,k:u64) -> bool {
+    if k==0 { d.category[i]!=3 } else { d.category[i]==k }
+}
+priv fn shown_ids(d:Demo) -> Vec<u64> {
+    let ids:Vec<u64> = []
+    for j in 0..d.rows.len() {
+        let i = if d.ascending { d.rows.len()-1-j } else { j }
+        if matches_tab(d,i,d.tab) { ids.push(i) }
+    }
+    move ids
+}
+priv fn hit(d:Demo,x:f32,y:f32) -> u64 {
+    if y>=43.0 && y<85.0 {
+        if x>=950.0 && x<1016.0 { return 8 }
+        if x>=850.0 && x<943.0 { return 9 }
+    }
+    if y>=609.0 && y<634.0 && x>=878.0 && x<1016.0 { return if x<945.0 { 18 } else { 19 } }
+    if x>=14.0 && x<210.0 && y>=135.0 && y<311.0 { return ((y-135.0)/44.0).to_u64() }
+    if x>=246.0 && x<1016.0 {
+        if y>=142.0 && y<606.0 {
+            let row = ((y-142.0)/58.0).to_u64()
+            let ids = shown_ids(d)
+            if row+d.offset<ids.len() { return 20+ids[row+d.offset] }
+        }
+        if y>=103.0 && y<142.0 { return if x>900.0 { 5 } else { 4 } }
+        if y>=635.0 && y<677.0 && x>=884.0 { return 6 }
+        if y>=635.0 && y<677.0 && x>=780.0 { return 7 }
+    }
+    std.u64.MAX
+}
+priv fn click_demo(mut d:Demo,k:u64) {
+    if k<4 { d.tab=k; d.offset=0; for i in 0..d.rows.len() { d.checked[i]=false } }
+    else if k==8 { d.zh= !d.zh }
+    else if k==18 { d.offset=if d.offset>8 { d.offset-8 } else { 0 } }
+    else if k==19 && d.offset+8<shown_ids(d).len() { d.offset+=8 }
+    else if k==5 { d.ascending= !d.ascending; d.offset=0 }
+    else if k>=20 && k<20+d.rows.len() { d.checked[k-20]= !d.checked[k-20] }
+    else if k==4 {
+        let all=true
+        for i in shown_ids(d) { if !d.checked[i] { all=false } }
+        for i in shown_ids(d) { d.checked[i]= !all }
+    } else if k==6 || k==7 {
+        for i in shown_ids(d) {
+            if d.checked[i] {
+                d.simulated=true
+                d.offset=0
+                d.category[i]=if k==6 { if d.tab==3 { 1 } else { 3 } } else if d.tab==2 { 1 } else { 2 }
+                d.checked[i]=false
+            }
+        }
+    }
+}
+priv fn box_mark(mut s:Scene,y:f32,on:bool) {
+    panel(mut s,262.0,y,16.0,16.0,if on { RED } else { 0x62626c },4.0)
+    if on { caption(mut s,264.0,y-2.0,"✓",13.0,WHITE) }
+    else { panel(mut s,263.5,y+1.5,13.0,13.0,0x19191e,3.0) }
+}
+priv fn demo_frame(d:Demo) -> NativeFrame {
+    let s=Scene.new()
+    let z=d.zh
+    let nav=if z { ["全部会话","活跃会话","已归档","回收区"] } else { ["All sessions","Active","Archived","Trash"] }
+    panel(mut s,0.0,0.0,2400.0,1600.0,0x101013,0.0)
+    panel(mut s,0.0,0.0,222.0,1600.0,0x18181d,0.0)
+    panel(mut s,221.0,0.0,1.0,1600.0,0x2e2e35,0.0)
+    panel(mut s,22.0,53.0,32.0,32.0,0xd81e3d,9.0)
+    for i in 0..3 { panel(mut s,29.0,61.0+i.to_f32()*6.0,18.0-i.to_f32()*4.0,3.0,WHITE,1.5) }
+    caption(mut s,65.0,57.0,"Codex Sweep",18.0,WHITE)
+    caption(mut s,24.0,110.0,if z { "会话库" } else { "Library" },12.0,GRAY)
+    let total:u64=0
+    for i in 0..d.rows.len() { if d.category[i]!=3 { total+=d.rows[i].info.len } }
+    for i in 0..4 {
+        let y=135.0+44.0*i.to_f32()
+        let active=i==d.tab
+        let c=if active { 0xff6375 } else { 0xc6c6ce }
+        if active || d.hover==i { panel(mut s,14.0,y,194.0,39.0,if d.down==i { 0x70202c } else if active { 0x3c1d27 } else { 0x28282f },8.0) }
+        let count:u64=0
+        for j in 0..d.rows.len() { if matches_tab(d,j,i) { count+=1 } }
+        let icons=["▦","◉","▣","↺"]
+        caption(mut s,27.0,y+8.0,icons[i],16.0,c)
+        caption(mut s,55.0,y+9.0,nav[i],14.0,c)
+        caption(mut s,178.0,y+10.0,"$count",13.0,c)
+    }
+    caption(mut s,24.0,530.0,if z { "会话占用" } else { "Session files" },13.0,GRAY)
+    caption(mut s,24.0,555.0,size_label(total),23.0,WHITE)
+    panel(mut s,24.0,598.0,174.0,6.0,0x38383f,3.0)
+    panel(mut s,24.0,598.0,174.0*total.to_f32()/std.num.max<u64>(1,d.storage).to_f32(),6.0,RED,3.0)
+    caption(mut s,24.0,615.0,if z { "Codex 总计   ${size_label(d.storage)}" } else { "Codex total   ${size_label(d.storage)}" },12.0,GRAY)
+    caption(mut s,24.0,661.0,if z { "BloodUI   /   预览版" } else { "BloodUI   /   Preview" },12.0,0x868690)
+    let ids=shown_ids(d)
+    caption(mut s,248.0,48.0,nav[d.tab],24.0,WHITE)
+    panel(mut s,950.0,45.0,66.0,34.0,if d.hover==8 { 0x572432 } else { 0x2b2b32 },8.0)
+    caption(mut s,971.0,52.0,if z { "EN" } else { "中文" },13.0,WHITE)
+    panel(mut s,850.0,45.0,92.0,34.0,if d.hover==9 { 0x572432 } else { 0x2b2b32 },8.0)
+    caption(mut s,871.0,52.0,if z { "重新扫描" } else { "Refresh" },13.0,WHITE)
+    let status=if d.simulated { if z { "模拟变更 · 刷新可重置" } else { "Simulated · Refresh to reset" } } else if z { "本地数据 · 只读" } else { "Local data · Read only" }
+    caption(mut s,650.0,53.0,status,13.0,GRAY)
+    panel(mut s,246.0,102.0,770.0,505.0,0x18181c,12.0)
+    let selected:u64=0
+    let bytes:u64=0
+    for i in ids { if d.checked[i] { selected+=1; bytes+=d.rows[i].info.len } }
+    box_mark(mut s,114.0,selected>0 && selected==ids.len())
+    if selected>0 && selected<ids.len() { panel(mut s,266.0,121.0,8.0,2.0,RED,1.0) }
+    caption(mut s,295.0,112.0,if z { "会话   ·   ${ids.len()}" } else { "Files   ·   ${ids.len()}" },13.0,GRAY)
+    caption(mut s,758.0,112.0,if z { "最后更新" } else { "Updated" },13.0,GRAY)
+    caption(mut s,916.0,112.0,if z { if d.ascending { "大小 ↑" } else { "大小 ↓" } } else if d.ascending { "Size ↑" } else { "Size ↓" },13.0,if d.hover==5 { RED } else { WHITE })
+    if d.failed { caption(mut s,550.0,328.0,if z { "扫描失败" } else { "Scan failed" },16.0,RED) } else if ids.is_empty() { caption(mut s,570.0,328.0,if z { "暂无会话" } else { "No sessions" },16.0,GRAY) }
+    let end=std.num.min(ids.len(),d.offset+8)
+    if ids.len()>8 {
+        caption(mut s,744.0,610.0,"${d.offset+1} – $end  /  ${ids.len()}",12.0,GRAY)
+        caption(mut s,886.0,610.0,if z { "上一页" } else { "Prev" },12.0,if d.hover==18 { RED } else { WHITE })
+        caption(mut s,958.0,610.0,if z { "下一页" } else { "Next" },12.0,if d.hover==19 { RED } else { WHITE })
+    }
+    for j in 0..end-d.offset {
+        let i=ids[j+d.offset]
+        let r=d.rows[i]
+        let y=142.0+j.to_f32()*58.0
+        let on=d.checked[i]
+        if on || d.hover==20+i { panel(mut s,247.0,y,768.0,57.0,if d.down==20+i { 0x612435 } else if on { 0x351b24 } else { 0x27272e },4.0) }
+        panel(mut s,260.0,y,742.0,1.0,0x2c2b32,0.0)
+        box_mark(mut s,y+21.0,on)
+        caption(mut s,295.0,y+7.0,crop_label(r.title,42),14.0,WHITE)
+        caption(mut s,295.0,y+30.0,crop_label(if r.cwd=="" { "${r.name[28..64]}" } else { r.cwd.clone() },49),12.0,GRAY)
+        if d.category[i]==2 { caption(mut s,660.0,y+18.0,if z { "已归档" } else { "Archived" },12.0,GRAY) }
+        caption(mut s,752.0,y+18.0,r.updated,13.0,GRAY)
+        caption(mut s,916.0,y+10.0,size_label(r.info.len),13.0,WHITE)
+        panel(mut s,916.0,y+37.0,74.0,3.0,0x38353d,1.5)
+        panel(mut s,916.0,y+37.0,74.0*r.info.len.to_f32()/std.num.max<u64>(1,d.rows[0].info.len).to_f32(),3.0,if on { RED } else { 0x85858e },1.5)
+    }
+    caption(mut s,248.0,645.0,if z { "已选 $selected 项    ·    ${size_label(bytes)}" } else { "$selected selected   ·   ${size_label(bytes)}" },15.0,WHITE)
+    if d.tab!=3 {
+        panel(mut s,780.0,635.0,92.0,40.0,if d.hover==7 { 0x43434e } else { 0x28282e },8.0)
+        caption(mut s,789.0,645.0,if d.tab==2 { if z { "模拟恢复" } else { "Try restore" } } else if z { "模拟归档" } else { "Try archive" },13.0,WHITE)
+    }
+    panel(mut s,884.0,635.0,132.0,40.0,if selected==0 { 0x49232a } else if d.down==6 { 0x9b1028 } else if d.hover==6 { RED } else { 0xd91a38 },8.0)
+    caption(mut s,902.0,645.0,if d.tab==3 { if z { "模拟恢复所选" } else { "Try restore" } } else if z { "模拟移入回收区" } else { "Try trash" },14.0,WHITE)
+    compile_frame(s.finish(),1.0)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let win=NativeWindow.open(WindowId { value:1 },WindowOptions { bounds:.Windowed { bounds:area(0.0,0.0,1040.0,704.0) },title:"Codex Sweep — BloodUI Preview" }) catch {
+            WindowError.MissingWindow => return 1
+            WindowError.InvalidViewport => return 1
+            WindowError.InvalidScale => return 1
+            NativeWindowError.OpenFailed => return 1
+        }
+        let home=std.os.env("HOME") ?? ""
+        let root=std.os.env("CODEX_HOME") ?? "$home/.codex"
+        if !root.starts_with("/") || root=="/" { return 1 }
+        let prefs=prefix("$root/.sweep-settings",64) ?? ""
+        let zh= !prefs.starts_with("false ")
+        let d=read_catalog(root,zh) ?? Demo { failed:true,zh }
+        if (std.os.env("SWEEP_COUNTS") ?? "")=="1" {
+            for cat in 1..4 {
+                let n:u64=0
+                let bytes:u64=0
+                for i in 0..d.rows.len() {
+                    if d.category[i]==cat { n+=1; bytes+=d.rows[i].info.len }
+                }
+                std.sys.Stdio.eprintln("$cat $n $bytes")
+            }
+            std.sys.Stdio.eprintln("total ${d.storage}")
+            let _=win.close()
+            return if d.failed { 1 } else { 0 }
+        }
+        let dirty=true
+        loop {
+            if dirty { let _=win.present(demo_frame(d)); dirty=false }
+            for event in win.poll_events(80) {
+                match event {
+                    .Close => { let _=win.close(); return 0 }
+                    .Mouse(.Move(p)) => { d.hover=hit(d,p.position.x.value,p.position.y.value); dirty=true }
+                    .Mouse(.Scroll(p)) => {
+                        if p.delta.y.value>0.0 && d.offset+8<shown_ids(d).len() { d.offset+=1 }
+                        else if p.delta.y.value<0.0 && d.offset>0 { d.offset-=1 }
+                        dirty=true
+                    }
+                    .Mouse(.Down(p)) => { d.down=hit(d,p.position.x.value,p.position.y.value); dirty=true }
+                    .Mouse(.Up(p)) => {
+                        let k=hit(d,p.position.x.value,p.position.y.value)
+                        if k==d.down {
+                            if k==9 { let language=d.zh; d=read_catalog(root,language) ?? Demo { failed:true,zh:language } }
+                            else { click_demo(mut d,k) }
+                        }
+                        d.down=std.u64.MAX
+                        dirty=true
+                    }
+                    _ => dirty=true
+                }
+            }
+        }
+    }
+}
+
+test "preview language, page navigation, simulated trash and rescan" {
+    provide { std.sys.Host } {
+        let tmp=std.r#test.TempDir.with_prefix("preview")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root=std.r#test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all("$root/sessions")?
+        for i in 0..9 {
+            std.sys.write_text("$root/sessions/rollout-2026-01-02T00-00-00-01a00000-0000-0000-0000-00000000000$i.jsonl","abc")?
+        }
+        let d=read_catalog(root,true)?
+        assert d.storage==27 && shown_ids(d).len()==9
+        click_demo(mut d,8)
+        assert !d.zh
+        click_demo(mut d,19)
+        assert d.offset==8
+        click_demo(mut d,28)
+        click_demo(mut d,6)
+        assert d.simulated && shown_ids(d).len()==8
+        d=read_catalog(root,false)?
+        assert shown_ids(d).len()==9 && !d.simulated
+    }
+}

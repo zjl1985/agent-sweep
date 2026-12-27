@@ -1,0 +1,33 @@
+namespace sweep
+
+priv fn crimson() -> ui.Color { ui.Color.srgb(211,22,49,1.0) }
+priv fn paper() -> ui.Color { ui.Color.srgb(255,250,250,1.0) }
+
+priv fn interactive(t: ui.Theme, active: bool) -> ui.Style {
+    let red = crimson()
+    ui.Style {
+        bg: .Some(if active { red } else { t.surface }),
+        border: .Some(if active { red } else { t.border }), border_w: 1.0,
+        color: .Some(if active { paper() } else { t.text }),
+        hover_bg: .Some(if active { ui.Color.srgb(242,42,67,1.0) } else { ui.Color.mix_srgb(t.surface,red,0.26) }),
+        hover_border: .Some(ui.Color.srgb(255,65,84,1.0)),
+        pressed_bg: .Some(ui.Color.srgb(142,6,28,1.0)), pressed_color: .Some(paper()),
+        pressed_border: .Some(red), radius: 8.0, corners: .Squircle,
+        font: ui.Font.aligned(13.0,ui.FACE_SEMIBOLD,.Center)
+    }
+}
+
+priv fn action(mut v: ui.View<Msg>, key: str, label: str, active: bool, t: ui.Theme, move msg: Msg) {
+    let style = v.style(interactive(t,active).with_pad_xy(13.0,6.0))
+    v.button_box(key,label,.Hug,.Fixed(32.0),style,move msg)
+}
+
+priv fn picker(mut v: ui.View<Msg>,key: str,labels: [str],choice: u64,width: f32,t: ui.Theme,pick: |u64| -> Msg) {
+    let base = v.style(ui.Style { bg: .Some(t.surface),radius: 9.0,corners: .Squircle,border_w: 1.0,border: .Some(t.border) })
+    v.row(key,ui.Box { w: .Fixed(width),style: base,gap: 2.0 }.with_pad_all(3.0)) { mut v =>
+        for i in 0..labels.len() {
+            let style = v.style(ui.Style { border_w: 0.0,radius: 6.0,font: ui.Font.aligned(12.0,ui.FACE_SEMIBOLD,.Center),..interactive(t,i == choice) })
+            v.button_box("option$i",labels[i],.Fill,.Fixed(28.0),style,pick(i))
+        }
+    }
+}

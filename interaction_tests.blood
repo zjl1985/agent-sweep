@@ -1,0 +1,53 @@
+namespace sweep
+
+priv fn route(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Toggle(i) => s.rows[i].selected = !s.rows[i].selected
+        .Tab(i) => s.tab = i
+        .Settings => s.settings = !s.settings
+        .Age(i) => s.age = i
+        _ => ()
+    }
+    move cmds
+}
+
+test "pointer feedback, toolbar, filters, full row and checkbox" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sweep-click")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        std.sys.Fs.make_dir_all("$root/sessions")?
+        std.sys.write_text("$root/sessions/rollout-2026-01-02T00-00-00-01a00000-0000-0000-0000-00000000000b.jsonl","{}")?
+        let s = State { root: root.clone() }
+        reload(mut s)
+        let w = ui.Scene.open<Msg>(256,980.0,740.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let id = ui.key("root")
+        let list = id.child("list0-0").child("row0")
+        let targets = [list.child("date"),list.child("check").child("pick").child("action"),id.child("stats").child("metric1"),id.child("filters").child("age").child("option1"),id.child("head").child("settings")]
+        for i in 0..targets.len() {
+            let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
+            let .Some(ix) = w.slab.v.decl.find(targets[i]) else { assert false; return }
+            let box = w.slab.shown.presented[ix.to_u64()]
+            let rest = w.slab.shown.state[ix.to_u64()]
+            let x = box.x + box.w * 0.5
+            let y = box.y + box.h * 0.5
+            w.input_with(mut s,.Move { x,y },draw,route)
+            let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
+            let hover = w.slab.shown.state[ix.to_u64()]
+            w.input_with(mut s,.Down { x,y },draw,route)
+            let _ = w.step_with(s,mut sh,ui.OutlineText {},draw)
+            if i >= 3 {
+                assert hover != rest
+                assert w.slab.shown.state[ix.to_u64()] != hover
+            }
+            w.input_with(mut s,.Up { x,y },draw,route)
+            if i == 0 { assert s.rows[0].selected }
+            if i == 1 { assert !s.rows[0].selected }
+            if i == 2 { assert s.tab == 1 }
+            if i == 3 { assert s.age == 1 }
+            if i == 4 { assert s.settings }
+        }
+    }
+}
